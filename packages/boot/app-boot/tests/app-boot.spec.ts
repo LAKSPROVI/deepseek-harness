@@ -25,6 +25,36 @@ const tmp = (): string => {
   return dir
 }
 
+it('records opt-in plugin setup and activation without logging plugin configuration', async () => {
+  const dir = tmp()
+  const plugin = join(dir, 'timed.mjs')
+  const configuration = join(dir, 'cordis.yml')
+  writeFileSync(plugin, 'export function apply() {}')
+  writeFileSync(configuration, JSON.stringify([
+    { id: 'timed', name: pathToFileURL(plugin).href, config: { opaque: 'private-value' } },
+  ]))
+  vi.stubEnv('DSH_DESKTOP_BOOT_TIMINGS', '1')
+  const log = vi.spyOn(console, 'info').mockImplementation(() => {})
+  try {
+    const ctx = await boot(NAME, configuration)
+    try {
+      const rows = log.mock.calls.filter(([prefix]) => prefix === 'desktop plugin startup:')
+      expect(rows.map(([, entry]) => JSON.parse(String(entry)))).toContainEqual({
+        id: 'include:timed',
+        state: 2,
+        setupMs: expect.any(Number),
+        activationMs: expect.any(Number),
+      })
+      expect(JSON.stringify(rows)).not.toContain('private-value')
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  } finally {
+    log.mockRestore()
+    vi.unstubAllEnvs()
+  }
+})
+
 describe('resolveConfigPath', () => {
   it('resolves relative to the given cwd outside replay mode', () => {
     expect(resolveConfigPath('./cordis.yml', undefined, `${sep}base`)).toBe(resolve(`${sep}base`, 'cordis.yml'))

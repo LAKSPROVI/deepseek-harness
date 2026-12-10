@@ -178,6 +178,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   // The supervisor owns the client/transport generations, the reconnect
   // loop, and the live tool registrations; disposal stops reconnection,
   // quiesces in-flight work, and unregisters the current generation.
+  const startedAt = process.env.DSH_DESKTOP_BOOT_TIMINGS === '1' ? performance.now() : undefined
   const connection = startConnection(ctx, config, reconnect)
   registerServerContext(ctx, config.serverName, connection)
   let stopping: Promise<void> | undefined
@@ -197,6 +198,13 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   // fiber (Cordis rolls it back); otherwise the error is logged and the
   // supervisor enters its reconnect loop.
   const outcome = await connection.ready
+  if (startedAt !== undefined) {
+    console.info('desktop MCP startup:', JSON.stringify({
+      server: config.serverName,
+      elapsedMs: Math.round(performance.now() - startedAt),
+      connected: outcome.error === undefined,
+    }))
+  }
   if (outcome.error !== undefined && config.failOnStartupError) {
     throw new Error(`mcp-client(${config.serverName}): initial connection or tool synchronization failed`, { cause: outcome.error })
   }

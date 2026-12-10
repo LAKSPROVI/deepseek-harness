@@ -939,6 +939,45 @@ export async function auditStartupEntries(
   if (failures.length > 0) warn(activationDiagnostic(binName, failures))
 }
 
+interface StartupTiming {
+  createdAt: number
+  fiberAt?: number
+  settledAt?: number
+}
+
+function observeStartupTiming(ctx: Context): () => void {
+  const entries = new Map<Entry, StartupTiming>()
+  const onEntry = ctx.on('loader/entry-init', (entry) => {
+    entries.set(entry, { createdAt: performance.now() })
+  }, { global: true })
+  const onFiber = ctx.on('internal/plugin', (fiber) => {
+    if (fiber.uid === null || fiber.entry === undefined) return
+    const timing = entries.get(fiber.entry)
+    if (timing !== undefined) timing.fiberAt ??= performance.now()
+  }, { global: true })
+  const onStatus = ctx.on('internal/status', (fiber) => {
+    if (fiber.entry === undefined || (fiber.state !== FIBER_ACTIVE && fiber.state !== FIBER_FAILED)) return
+    const timing = entries.get(fiber.entry)
+    if (timing !== undefined) timing.settledAt ??= performance.now()
+  }, { global: true })
+
+  return () => {
+    onStatus()
+    onFiber()
+    onEntry()
+    for (const [entry, timing] of entries) {
+      if (entry.parent === undefined || entry.options.group || entry.options.id === undefined) continue
+      const { createdAt, fiberAt, settledAt } = timing
+      console.info('desktop plugin startup:', JSON.stringify({
+        id: entry.id,
+        state: entry.fiber?.state ?? null,
+        setupMs: fiberAt === undefined ? null : Math.round(fiberAt - createdAt),
+        activationMs: fiberAt === undefined || settledAt === undefined ? null : Math.round(settledAt - fiberAt),
+      }))
+    }
+  }
+}
+
 /**
  * Boot the Loader against `absoluteConfigPath` and return only after the whole
  * tree settles. Relative entry names resolve against the config directory;
@@ -990,6 +1029,7 @@ export async function boot(
   })
   // Two failure labels: `prepare` runs before any config-tree entry mounts,
   // so its failure is host setup, not the plugin tree.
+  let reportTiming: (() => void) | undefined
   let stage = 'host preparation failed'
   try {
     ctx.baseUrl = pathToFileURL(dirname(absoluteConfigPath)).href + '/'
@@ -1000,6 +1040,7 @@ export async function boot(
       void Promise.resolve(next()).catch((error: unknown) => { ctx.logger.error(error) })
     }, { global: true, prepend: true })
     await ctx.plugin(Loader)
+    if (process.env.DSH_DESKTOP_BOOT_TIMINGS === '1') reportTiming = observeStartupTiming(ctx)
     await prepare?.(ctx)
     stage = 'plugin tree failed to load'
     await mountRootInclude(ctx, absoluteConfigPath, patches, bareModuleBaseUrl, binName)
@@ -1011,8 +1052,10 @@ export async function boot(
     await ctx.get('loader')?.await()
     if (ctx.get('loader') === undefined) return ctx
     await auditStartupEntries(ctx, binName)
+    reportTiming?.()
     return ctx
   } catch (cause) {
+    reportTiming?.()
     // Root-fiber disposal contains cleanup failures per observer (Cordis
     // fiber.ts hardening) and a repeated call returns the settled single-shot
     // result, so this await cannot reject and replace `cause`.

@@ -6,13 +6,14 @@ import {
   mkdirSync,
   readFileSync,
   readdirSync,
+  readlinkSync,
   realpathSync,
   rmSync,
   symlinkSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { createDevelopmentProjectMetadata } from '../src/project-manager.ts'
 import type { DesktopRelease } from '../src/release.ts'
 import { DESKTOP_RUNTIME_FILE, type DesktopRuntimeDescriptor } from '../src/runtime-tree.ts'
@@ -64,36 +65,25 @@ function removeOwnedPath(path: string): void {
   unlinkSync(path)
 }
 
-function linkDirectory(source: string, destination: string): void {
-  mkdirSync(dirname(destination), { recursive: true })
-  symlinkSync(realpathSync(source), destination, process.platform === 'win32' ? 'junction' : 'dir')
-}
-
-function mirrorDependencyLinks(sourceRoot: string, destinationRoot: string): string[] {
-  const names: string[] = []
+function dependencyLinks(sourceRoot: string): Map<string, string> {
+  const links = new Map<string, string>()
   for (const entry of readdirSync(sourceRoot, { withFileTypes: true })) {
-    if (entry.name === '.bin') continue
+    if (entry.name === '.bin' || (!entry.isDirectory() && !entry.isSymbolicLink())) continue
     const source = join(sourceRoot, entry.name)
-    if (entry.name.startsWith('@') && (entry.isDirectory() || entry.isSymbolicLink())) {
-      mkdirSync(join(destinationRoot, entry.name), { recursive: true })
+    if (entry.name.startsWith('@')) {
       for (const scoped of readdirSync(source, { withFileTypes: true })) {
-        if (!scoped.isDirectory() && !scoped.isSymbolicLink()) continue
-        linkDirectory(join(source, scoped.name), join(destinationRoot, entry.name, scoped.name))
-        names.push(`${entry.name}/${scoped.name}`)
+        if (scoped.isDirectory() || scoped.isSymbolicLink()) {
+          links.set(`${entry.name}/${scoped.name}`, join(source, scoped.name))
+        }
       }
-      continue
-    }
-    if (entry.isDirectory() || entry.isSymbolicLink()) {
-      linkDirectory(source, join(destinationRoot, entry.name))
-      names.push(entry.name)
+    } else {
+      links.set(entry.name, source)
     }
   }
-  return names
+  return links
 }
 
-/** Configured workspace plugins must resolve from the profile even when pnpm does not hoist them. */
-function mirrorWorkspaceDependencies(roots: readonly string[], destinationRoot: string): string[] {
-  const names: string[] = []
+function collectWorkspaceDependencies(roots: readonly string[], links: Map<string, string>): void {
   const visited = new Set<string>()
   const visit = (directory: string): void => {
     const source = realpathSync(directory)
@@ -106,19 +96,40 @@ function mirrorWorkspaceDependencies(roots: readonly string[], destinationRoot: 
       if (!existsSync(dependency)) {
         throw new Error(`desktop development: ${name} is missing from ${source}; run pnpm install`)
       }
-      const destination = join(destinationRoot, ...name.split('/'))
-      removeOwnedPath(destination)
-      linkDirectory(dependency, destination)
-      names.push(name)
+      links.set(name, dependency)
       visit(dependency)
     }
   }
   for (const directory of roots) visit(directory)
-  return names
+}
+
+function canReuseProject(projectDir: string, links: ReadonlyMap<string, string>, descriptor: string): boolean {
+  try {
+    if (!lstatSync(projectDir).isDirectory()) return false
+    if (!['package.json', 'pnpm-workspace.yaml', DESKTOP_RUNTIME_FILE]
+      .every(file => lstatSync(join(projectDir, file)).isFile())) return false
+    if (readFileSync(join(projectDir, DESKTOP_RUNTIME_FILE), 'utf8') !== descriptor) return false
+    const modules = join(projectDir, 'node_modules')
+    if (!lstatSync(modules).isDirectory()) return false
+    for (const item of readdirSync(modules, { withFileTypes: true })) {
+      if (item.name.startsWith('@') ? !item.isDirectory() : !item.isSymbolicLink()) return false
+    }
+    const existing = dependencyLinks(modules)
+    if (existing.size !== links.size) return false
+    for (const [name, target] of links) {
+      const link = existing.get(name)
+      if (link === undefined || !lstatSync(link).isSymbolicLink()) return false
+      if (resolve(dirname(link), readlinkSync(link)) !== resolve(target)) return false
+    }
+    return true
+  } catch (error) {
+    if (error instanceof Error && 'code' in error && (error.code === 'ENOENT' || error.code === 'ENOTDIR')) return false
+    throw error
+  }
 }
 
 /**
- * Replace one disposable project with links to the current built workspace.
+ * Reuse a matching disposable project or recreate its projection of the built workspace.
  * @param options - Project destination, CLI package, release identity, and build target.
  * @returns the absolute project directory supplied by the caller.
  */
@@ -144,26 +155,31 @@ export function prepareDevelopmentProject(options: DevelopmentProjectOptions): s
     throw new Error('desktop development: apps/desktop-host/lib/index.js is missing; run pnpm run build')
   }
 
-  removeOwnedPath(options.projectDir)
-  createDevelopmentProjectMetadata(options.projectDir, options.release)
-  const destinationModules = join(options.projectDir, 'node_modules')
-  mkdirSync(destinationModules, { recursive: true })
-  const names = [
-    ...mirrorDependencyLinks(options.dependencyDir, destinationModules),
-    ...mirrorWorkspaceDependencies([options.cliDir, options.hostDir], destinationModules),
-  ]
-  const dshLink = join(destinationModules, '@deepseek-ai', 'dsh')
-  removeOwnedPath(dshLink)
-  linkDirectory(options.cliDir, dshLink)
-  const hostLink = join(destinationModules, '@deepseek-ai', 'dsh-desktop-host')
-  removeOwnedPath(hostLink)
-  linkDirectory(options.hostDir, hostLink)
-  const sharedPackages = [...new Set([...names, '@deepseek-ai/dsh', '@deepseek-ai/dsh-desktop-host'])].flatMap((name) => {
-    const manifest = readManifest(join(destinationModules, name, 'package.json'))
-    return typeof manifest.version === 'string' ? [{ name, version: manifest.version, path: `node_modules/${name}` }] : []
-  })
+  const links = dependencyLinks(options.dependencyDir)
+  collectWorkspaceDependencies([options.cliDir, options.hostDir], links)
+  links.set('@deepseek-ai/dsh', options.cliDir)
+  links.set('@deepseek-ai/dsh-desktop-host', options.hostDir)
+  const sharedPackages: DesktopRuntimeDescriptor['sharedPackages'][number][] = []
+  for (const [name, source] of links) {
+    const target = realpathSync(source)
+    links.set(name, target)
+    const { version } = readManifest(join(target, 'package.json'))
+    if (typeof version === 'string') sharedPackages.push({ name, version, path: `node_modules/${name}` })
+  }
   const runtime: DesktopRuntimeDescriptor = { schemaVersion: 1, release: options.release,
     ...desktopTargetPlatform(options.target), sharedPackages, files: [] }
-  writeFileSync(join(options.projectDir, DESKTOP_RUNTIME_FILE), `${JSON.stringify(runtime, undefined, 2)}\n`)
+  const descriptor = `${JSON.stringify(runtime, undefined, 2)}\n`
+  if (!canReuseProject(options.projectDir, links, descriptor)) {
+    removeOwnedPath(options.projectDir)
+    const destinationModules = join(options.projectDir, 'node_modules')
+    mkdirSync(destinationModules, { recursive: true })
+    for (const [name, target] of links) {
+      const destination = join(destinationModules, name)
+      mkdirSync(dirname(destination), { recursive: true })
+      symlinkSync(target, destination, process.platform === 'win32' ? 'junction' : 'dir')
+    }
+    writeFileSync(join(options.projectDir, DESKTOP_RUNTIME_FILE), descriptor)
+  }
+  createDevelopmentProjectMetadata(options.projectDir, options.release)
   return options.projectDir
 }
