@@ -1,10 +1,12 @@
 /** Build and launch the unpackaged Electron shell against the current workspace. */
 
 import { spawn, execFileSync } from 'node:child_process'
-import { existsSync, readFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
-import { join, resolve } from 'node:path'
+import { isAbsolute, join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
+import { withFileLock } from '@deepseek-ai/dsh-atomic-write'
 import { DESKTOP_HOST_PROTOCOL_VERSION } from '../src/host-protocol.ts'
 import type { DesktopRelease } from '../src/release.ts'
 import { developmentRuntimeDirectory, resolveDesktopBuildTarget } from './desktop-build-paths.mjs'
@@ -16,6 +18,14 @@ const APP_ROOT = resolve(import.meta.dirname, '..')
 const REPOSITORY_ROOT = resolve(APP_ROOT, '..', '..')
 const BUILD_ROOT = join(APP_ROOT, '.desktop-build')
 const DEVELOPMENT_ROOT = join(BUILD_ROOT, 'development')
+
+function developmentCache(): string {
+  const directory = process.env.DSH_DESKTOP_DEVELOPMENT_CACHE
+  if (directory === undefined) return DEVELOPMENT_ROOT
+  if (!isAbsolute(directory)) throw new Error('desktop development: DSH_DESKTOP_DEVELOPMENT_CACHE must be absolute')
+  const workspace = createHash('sha256').update(REPOSITORY_ROOT).digest('hex')
+  return join(directory, workspace)
+}
 
 interface PackageManifest {
   readonly version?: string
@@ -56,7 +66,7 @@ async function runPackageScript(script: string, cwd: string): Promise<void> {
   await run(process.execPath, [packageManager, 'run', script], cwd)
 }
 
-async function launchElectron(): Promise<void> {
+async function launchElectron(projectDir: string, runtimeDir: string): Promise<void> {
   const require = createRequire(import.meta.url)
   const electron: unknown = require('electron')
   if (typeof electron !== 'string') throw new Error('desktop development: electron executable is unavailable')
@@ -68,7 +78,8 @@ async function launchElectron(): Promise<void> {
   const environment: NodeJS.ProcessEnv = {
     ...process.env,
     DSH_HOME: home,
-    DSH_DESKTOP_PRIMARY_RUNTIME_DIR: process.env.DSH_DESKTOP_PRIMARY_RUNTIME_DIR ?? developmentRuntimeDirectory(),
+    DSH_DESKTOP_DSH_DIR: process.env.DSH_DESKTOP_DSH_DIR ?? projectDir,
+    DSH_DESKTOP_PRIMARY_RUNTIME_DIR: process.env.DSH_DESKTOP_PRIMARY_RUNTIME_DIR ?? runtimeDir,
     DSH_DESKTOP_HOST_INSPECT_PORT: String(hostPort),
     DSH_DESKTOP_OPEN_DEVTOOLS: process.env.DSH_DESKTOP_OPEN_DEVTOOLS ?? '1',
     ELECTRON_ENABLE_LOGGING: process.env.ELECTRON_ENABLE_LOGGING ?? '1',
@@ -112,16 +123,23 @@ async function main(): Promise<void> {
       { encoding: 'utf8', env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } }).trim(),
     pnpmVersion,
   }
-  prepareDevelopmentProject({
-    projectDir: join(DEVELOPMENT_ROOT, 'project'),
-    cliDir: join(REPOSITORY_ROOT, 'apps', 'cli'),
-    hostDir: join(REPOSITORY_ROOT, 'apps', 'desktop-host'),
-    dependencyDir: join(REPOSITORY_ROOT, 'node_modules', '.pnpm', 'node_modules'),
-    release,
-    target: resolveDesktopBuildTarget(),
-  })
-  await preparePrimaryRuntime()
-  await launchElectron()
+  const cache = developmentCache()
+  const target = resolveDesktopBuildTarget()
+  mkdirSync(cache, { recursive: true })
+  const { projectDir, runtimeDir } = await withFileLock(join(cache, 'preparation'), async () => {
+    const projectDir = prepareDevelopmentProject({
+      projectDir: join(cache, 'project'),
+      cliDir: join(REPOSITORY_ROOT, 'apps', 'cli'),
+      hostDir: join(REPOSITORY_ROOT, 'apps', 'desktop-host'),
+      dependencyDir: join(REPOSITORY_ROOT, 'node_modules', '.pnpm', 'node_modules'),
+      release,
+      target,
+    })
+    const output = cache === DEVELOPMENT_ROOT ? undefined : join(cache, target, 'runtime')
+    const runtimeDir = await preparePrimaryRuntime({ reuseDevelopment: true, ...(output === undefined ? {} : { output }) })
+    return { projectDir, runtimeDir }
+  }, { waitMs: 600_000 })
+  await launchElectron(projectDir, runtimeDir ?? developmentRuntimeDirectory())
 }
 
 await main().catch((error: unknown) => {

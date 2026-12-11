@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -51,6 +51,18 @@ describe('desktop development project', () => {
     const descriptor = JSON.parse(readFileSync(join(project, 'desktop-runtime.json'), 'utf8')) as { platform: string; arch: string; sharedPackages: unknown[] }
     expect(descriptor).toMatchObject({ platform: 'darwin', arch: 'arm64' })
     expect(descriptor.sharedPackages).toContainEqual({ name: 'unhoisted', version: '1.2.3', path: 'node_modules/unhoisted' })
+    const manifestPath = join(project, 'desktop-runtime.json')
+    const snapshot = new Date('2020-01-01T00:00:00.000Z')
+    utimesSync(manifestPath, snapshot, snapshot)
+    const options = { projectDir: project, cliDir: cli, hostDir: host, dependencyDir: hoisted, release: release(), target: 'mac-arm64' } as const
+    prepareDevelopmentProject(options)
+    expect(statSync(manifestPath).mtimeMs).toBe(snapshot.getTime())
+
+    const missingLink = join(project, 'node_modules/unhoisted')
+    unlinkSync(missingLink)
+    prepareDevelopmentProject(options)
+    expect(realpathSync(missingLink)).toBe(realpathSync(dependency))
+    expect(statSync(manifestPath).mtimeMs).not.toBe(snapshot.getTime())
   })
 
   it('manages development plugins without modifying the linked workspace packages', async () => {
